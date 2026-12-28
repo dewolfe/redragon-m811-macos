@@ -8,7 +8,7 @@
 #include <unistd.h>
 #include <string.h>
 
-static NSString *const ErrorDomain=@"dev.dewolfe.M811";
+typedef void (^Progress)(NSString *stage, double fraction);
 static void Fail(NSString *s) { @throw [NSException exceptionWithName:@"M811Error" reason:s userInfo:nil]; }
 static void Check(BOOL ok, NSString *s) { if(!ok) Fail(s); }
 static void CheckIO(IOReturn r, NSString *op) { if(r) Fail([NSString stringWithFormat:@"%@ failed (0x%08x). Reconnect the receiver or cable and try Reload.",op,r]); }
@@ -40,7 +40,11 @@ static NSString *Describe(uint32_t v){
     if(v>>24==0x21){unsigned mod=(v>>16)&255,key=(v>>8)&255;NSMutableString *x=[NSMutableString string];if(mod&1)[x appendString:@"Ctrl + "];if(mod&2)[x appendString:@"Shift + "];if(mod&4)[x appendString:@"Option + "];if(mod&8)[x appendString:@"Command + "];[x appendString:Keys()[@(key)]?:[NSString stringWithFormat:@"Key 0x%02x",key]];return x;}
     return [NSString stringWithFormat:@"Existing binding (%08x)",v];
 }
-@interface Mouse : NSObject
+@protocol SettingsDevice <NSObject>
+-(NSDictionary *)snapshot;
+-(void)writeBlock:(NSData *)block general:(BOOL)general verifying:(void (^)(void))verifying;
+@end
+@interface Mouse : NSObject<SettingsDevice>
 @property(nonatomic,assign) IOHIDDeviceRef device;
 @property(nonatomic) int pid;
 @property(nonatomic,copy) NSString *firmware;
@@ -48,7 +52,7 @@ static NSString *Describe(uint32_t v){
 -(instancetype)init;
 -(NSData *)query:(uint8_t)cmd length:(NSUInteger)len;
 -(NSDictionary *)snapshot;
--(void)writeBlock:(NSData *)block general:(BOOL)general;
+-(void)writeBlock:(NSData *)block general:(BOOL)general verifying:(void (^)(void))verifying;
 @end
 @implementation Mouse
 -(instancetype)init {
@@ -74,11 +78,12 @@ static NSString *Describe(uint32_t v){
     return [NSData dataWithBytes:b length:len];
 }
 -(NSDictionary *)snapshot{NSData *g=[self query:_pid==0x2f?0x21:0x11 length:154],*b=[self query:_pid==0x2f?0x22:0x12 length:88];return @{@"general":g,@"buttons":b,@"firmware":_firmware?:@"Unknown",@"pid":@(_pid)};}
--(void)writeBlock:(NSData *)block general:(BOOL)general{
+-(void)writeBlock:(NSData *)block general:(BOOL)general verifying:(void (^)(void))verifying{
     Check([_firmware isEqualToString:@"2911"],@"Writes are only enabled for verified firmware 2911.");
     uint8_t cmd=general?(_pid==0x2f?0x21:0x11):(_pid==0x2f?0x22:0x12);
     NSData *p=Packet(block,cmd,general?0x92:0x50);
     CheckIO(IOHIDDeviceSetReport(_device,kIOHIDReportTypeFeature,8,p.bytes,p.length),@"Write settings");usleep(45000);
+    if(verifying)verifying();
     NSData *actual=[self query:cmd length:block.length];
     Check(Same(block,actual),@"Write readback did not match. Reload to inspect the mouse; a recovery backup was saved.");
 }
@@ -100,6 +105,39 @@ static void ValidateChange(NSDictionary *before,NSDictionary *after){
     NSSet *slots=[NSSet setWithArray:Slots()];for(NSUInteger i=8;i<88;i++)if(![slots containsObject:@((i-8)/4)])Check(x[i]==y[i],@"A protected button or reserved slot would change.");
     for(NSUInteger i=8;i<154;i++)if(i!=10&&i!=11&&!(i>=13&&i<=22)&&i!=69&&i!=70&&i!=72&&i!=76)Check(z[i]==w[i],@"An undocumented general-settings byte would change.");
 }
+// All device I/O and backup creation happen on one background operation at a time.
+typedef void (^SaveBackup)(NSDictionary *before,NSDictionary *after);
+static NSDictionary *Commit(id<SettingsDevice> d,NSDictionary *after,NSDictionary *before,Progress progress,SaveBackup saveBackup){
+    progress(@"Checking the active profile…",0.12);
+    NSDictionary *live=[d snapshot];
+    Check(EqualSnapshot(live,before),@"The mouse or active profile changed since Reload. Reload and try again.");
+    ValidateChange(before,after);
+    if(EqualSnapshot(before,after))return @{@"snapshot":live,@"message":@"No changes to apply."};
+    progress(@"Saving the recovery backup…",0.25);
+    saveBackup(before,after);
+    BOOL general=!Same(before[@"general"],after[@"general"]),buttons=!Same(before[@"buttons"],after[@"buttons"]);
+    NSUInteger count=(NSUInteger)general+(NSUInteger)buttons,done=0;
+    for(NSNumber *kind in @[@YES,@NO]){
+        BOOL isGeneral=kind.boolValue;
+        if(isGeneral?!general:!buttons)continue;
+        NSString *name=isGeneral?@"sensor and lighting settings":@"button mappings";
+        double start=0.35+0.45*done/count,verify=start+0.225/count;
+        progress([NSString stringWithFormat:@"Writing %@…",name],start);
+        [d writeBlock:after[isGeneral?@"general":@"buttons"] general:isGeneral verifying:^{
+            progress([NSString stringWithFormat:@"Verifying %@…",name],verify);
+        }];
+        done++;
+    }
+    progress(@"Verifying the complete mouse profile…",0.88);
+    NSDictionary *verified=[d snapshot];
+    Check(EqualSnapshot(verified,after),@"Final readback differs from requested settings. The backup is available.");
+    return @{@"snapshot":verified,@"message":@"Applied and verified by reading back the mouse. Previous settings saved in Backups."};
+}
+static SaveBackup RecoveryBackup(void){return ^(NSDictionary *before,NSDictionary *after){Backup(before,after);};}
+static NSString *ConnectionStatus(Mouse *d){
+    return [NSString stringWithFormat:@"Connected · %@ · firmware %@ · %@",d.pid==0x2f?@"2.4 GHz receiver":@"USB cable",d.firmware,d.battery>=0?[NSString stringWithFormat:@"%ld%% battery",(long)d.battery]:@"battery unavailable"];
+}
+typedef NSDictionary * (^DeviceOperation)(Progress progress);
 static NSTextField *Label(NSString *str,NSFont *font){NSTextField *f=[NSTextField labelWithString:str];f.font=font;return f;}
 static void Place(NSView *root,NSView *child,CGFloat x,CGFloat y,CGFloat w,CGFloat h){child.frame=NSMakeRect(x,y,w,h);[root addSubview:child];}
 static NSPopUpButton *Popup(void){return [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];}
@@ -109,8 +147,12 @@ static void AddChoice(NSPopUpButton *p,NSString *s,NSInteger tag){[p addItemWith
 @property NSTextField *status,*message,*dpi;
 @property NSPopUpButton *polling,*effect,*brightness;
 @property NSMutableArray<NSPopUpButton *> *bindings,*modifiers;
-@property NSButton *apply,*undo;
-@property NSDictionary *original,*lastBefore,*lastAfter;
+@property NSButton *apply,*undo,*reloadButton;
+@property NSPanel *operationPanel;
+@property NSProgressIndicator *operationProgress;
+@property NSTextField *operationStage;
+@property BOOL busy;
+@property NSDictionary *original;
 @end
 @implementation Controller
 -(void)applicationDidFinishLaunching:(NSNotification *)note{
@@ -138,12 +180,13 @@ static void AddChoice(NSPopUpButton *p,NSString *s,NSInteger tag){[p addItemWith
     Place(v,Label(@"Brightness",[NSFont systemFontOfSize:13]),424,167,90,26);
     self.brightness=Popup();for(int i=0;i<=4;i++)AddChoice(self.brightness,i==0?@"0 (minimum)": [NSString stringWithFormat:@"%d",i],i);Place(v,self.brightness,518,167,160,28);
     NSTextField *hint=[NSTextField wrappingLabelWithString:@"Only the active onboard profile is edited. Left/right click, wheel and the underside profile switch stay unchanged. ECO switch disables wireless RGB; brightness zero is the minimum, not a confirmed off mode."];hint.textColor=NSColor.secondaryLabelColor;hint.font=[NSFont systemFontOfSize:12];Place(v,hint,24,108,772,48);
-    NSButton *reload=[NSButton buttonWithTitle:@"Reload from mouse" target:self action:@selector(reload:)];Place(v,reload,24,61,160,32);
+    self.reloadButton=[NSButton buttonWithTitle:@"Reload from mouse" target:self action:@selector(reload:)];Place(v,self.reloadButton,24,61,160,32);
     self.undo=[NSButton buttonWithTitle:@"Restore backup…" target:self action:@selector(restore:)];Place(v,self.undo,192,61,150,32);
     self.apply=[NSButton buttonWithTitle:@"Apply to mouse" target:self action:@selector(apply:)];self.apply.bezelStyle=NSBezelStyleRounded;Place(v,self.apply,620,61,176,32);
     self.message=[NSTextField wrappingLabelWithString:@""];self.message.font=[NSFont systemFontOfSize:12];Place(v,self.message,24,6,772,48);
     [self.window makeKeyAndOrderFront:nil];[NSApp activateIgnoringOtherApps:YES];[self reload:nil];
 }
+-(NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender{(void)sender;return self.busy?NSTerminateCancel:NSTerminateNow;}
 -(BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)s{(void)s;return YES;}
 -(void)alert:(NSString *)title detail:(NSString *)detail {NSAlert *a=[NSAlert new];a.messageText=title;a.informativeText=detail?:@"Unknown error";[a runModal];}
 -(void)loadSnapshot:(NSDictionary *)s{
@@ -161,10 +204,71 @@ static void AddChoice(NSPopUpButton *p,NSString *s,NSInteger tag){[p addItemWith
     [self.polling selectItemAtIndex:g[10]-1];[self.effect selectItemWithTag:g[69]];[self effectChanged:nil];
     self.apply.enabled=[s[@"firmware"] isEqual:@"2911"];
 }
+-(void)setEditingEnabled:(BOOL)enabled{
+    for(NSControl *control in self.bindings)control.enabled=enabled;
+    for(NSControl *control in self.modifiers)control.enabled=enabled;
+    for(NSControl *control in @[self.dpi,self.polling,self.effect,self.brightness])control.enabled=enabled;
+    self.reloadButton.enabled=!self.busy;
+    self.apply.enabled=enabled&&[self.original[@"firmware"] isEqual:@"2911"];
+    self.undo.enabled=self.apply.enabled;
+}
+-(void)runOperation:(NSString *)title operation:(DeviceOperation)operation{
+    if(self.busy)return;
+    self.busy=YES;
+    [self setEditingEnabled:NO];
+    self.operationPanel=[[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,456,168) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    self.operationPanel.title=title;
+    NSView *root=self.operationPanel.contentView;
+    Place(root,Label(title,[NSFont systemFontOfSize:19 weight:NSFontWeightSemibold]),24,116,408,30);
+    self.operationStage=Label(@"Connecting to the mouse…",[NSFont systemFontOfSize:13]);
+    NSProgressIndicator *spinner=[[NSProgressIndicator alloc] initWithFrame:NSZeroRect];
+    spinner.style=NSProgressIndicatorStyleSpinning;spinner.controlSize=NSControlSizeSmall;spinner.indeterminate=YES;
+    Place(root,spinner,24,86,16,16);[spinner startAnimation:nil];
+    Place(root,self.operationStage,48,83,384,24);
+    self.operationProgress=[[NSProgressIndicator alloc] initWithFrame:NSZeroRect];
+    self.operationProgress.style=NSProgressIndicatorStyleBar;self.operationProgress.indeterminate=NO;
+    self.operationProgress.minValue=0;self.operationProgress.maxValue=1;self.operationProgress.doubleValue=0.04;
+    Place(root,self.operationProgress,24,55,408,18);
+    NSTextField *note=Label(@"Keep the mouse connected. Do not switch profiles.",[NSFont systemFontOfSize:12]);
+    note.textColor=NSColor.secondaryLabelColor;Place(root,note,24,21,408,24);
+    [self.window beginSheet:self.operationPanel completionHandler:nil];
+    // Dispatch each label and stage update to AppKit; never block its event loop.
+    Progress progress=^(NSString *stage,double fraction){
+        dispatch_async(dispatch_get_main_queue(),^{self.operationStage.stringValue=stage;self.operationProgress.doubleValue=fraction;});
+    };
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        @autoreleasepool{
+            NSDictionary *result=nil;NSString *error=nil;
+            @try{result=operation(progress);} @catch(NSException *e){error=e.reason?:@"Unknown error";}
+            dispatch_async(dispatch_get_main_queue(),^{
+                NSString *failure=error;
+                if(!failure){
+                    @try{[self loadSnapshot:result[@"snapshot"]];self.status.stringValue=result[@"status"];self.message.stringValue=result[@"message"];}
+                    @catch(NSException *e){failure=e.reason;}
+                }
+                if(failure){
+                    self.original=nil;
+                    self.status.stringValue=@"Reload required";
+                    self.message.stringValue=failure;
+                }else{
+                    self.operationStage.stringValue=@"Complete";self.operationProgress.doubleValue=1;
+                }
+                [self.window endSheet:self.operationPanel];
+                [self.operationPanel orderOut:nil];
+                self.operationPanel=nil;self.operationStage=nil;self.operationProgress=nil;
+                self.busy=NO;[self setEditingEnabled:self.original!=nil];
+                if(failure)[self alert:[NSString stringWithFormat:@"%@ failed",title] detail:failure];
+            });
+        }
+    });
+}
 -(void)reload:(id)sender {
-    (void)sender;self.apply.enabled=NO;self.undo.enabled=NO;self.original=nil;
-    @try{Mouse *d=[Mouse new];NSDictionary *s=[d snapshot];[self loadSnapshot:s];self.status.stringValue=[NSString stringWithFormat:@"Connected · %@ · firmware %@ · %@",d.pid==0x2f?@"2.4 GHz receiver":@"USB cable",d.firmware,d.battery>=0?[NSString stringWithFormat:@"%ld%% battery",(long)d.battery]:@"battery unavailable"];self.undo.enabled=self.apply.enabled;self.message.stringValue=self.apply.enabled?@"Settings read from mouse. Nothing has been changed.":@"Firmware is unverified: read-only mode.";}
-    @catch(NSException *e){self.status.stringValue=@"Mouse not available";self.message.stringValue=e.reason;self.apply.enabled=NO;self.undo.enabled=NO;}
+    (void)sender;
+    [self runOperation:@"Reading mouse settings" operation:^NSDictionary *(Progress progress){
+        Mouse *d=[Mouse new];progress(@"Reading the active profile…",0.5);
+        NSDictionary *s=[d snapshot];
+        return @{@"snapshot":s,@"status":ConnectionStatus(d),@"message":[s[@"firmware"] isEqual:@"2911"]?@"Settings read from mouse. Nothing has been changed.":@"Firmware is unverified: read-only mode."};
+    }];
 }
 -(void)effectChanged:(id)sender{
     (void)sender;if(!self.original)return;const uint8_t *g=[self.original[@"general"] bytes];NSInteger mode=self.effect.selectedTag;int i=(mode==1?70:mode==2?72:76),br=g[i]>>4;[self.brightness selectItemWithTag:MIN(4,br)];
@@ -182,37 +286,72 @@ static void AddChoice(NSPopUpButton *p,NSString *s,NSInteger tag){[p addItemWith
     g[10]=(uint8_t)(self.polling.indexOfSelectedItem+1);g[69]=(uint8_t)self.effect.selectedTag;NSUInteger o=g[69]==1?70:g[69]==2?72:76;g[o]=(g[o]&15)|(self.brightness.selectedTag<<4);
     NSMutableDictionary *out=[self.original mutableCopy];out[@"general"]=gd;out[@"buttons"]=b;ValidateChange(self.original,out);return out;
 }
--(void)commit:(NSDictionary *)after from:(NSDictionary *)before{
-    Mouse *d=[Mouse new];NSDictionary *live=[d snapshot];Check(EqualSnapshot(live,before),@"The mouse or active profile changed since Reload. Reload and try again.");
-    ValidateChange(before,after);if(EqualSnapshot(before,after)){self.message.stringValue=@"No changes to apply.";return;}
-    NSString *file=Backup(before,after);self.message.stringValue=[NSString stringWithFormat:@"Backup saved: %@",file.lastPathComponent];
-    if(!Same(before[@"general"],after[@"general"]))[d writeBlock:after[@"general"] general:YES];
-    if(!Same(before[@"buttons"],after[@"buttons"]))[d writeBlock:after[@"buttons"] general:NO];
-    NSDictionary *verified=[d snapshot];Check(EqualSnapshot(verified,after),@"Final readback differs from requested settings. The backup is available.");
-    [self loadSnapshot:verified];self.message.stringValue=@"Applied and verified by reading back the mouse. Previous settings saved in Backups.";
-}
 -(void)apply:(id)sender {
-    (void)sender;@try{Check(self.original!=nil,@"Reload the connected mouse first.");NSDictionary *desired=[self desired];[self commit:desired from:self.original];}
-    @catch(NSException *e){[self alert:@"Could not apply settings" detail:e.reason];[self reload:nil];}
+    (void)sender;if(self.busy)return;
+    @try{
+        Check(self.original!=nil,@"Reload the connected mouse first.");
+        // Capture all AppKit values on the main thread before starting device I/O.
+        NSDictionary *before=self.original,*after=[self desired];
+        [self runOperation:@"Applying mouse settings" operation:^NSDictionary *(Progress progress){
+            Mouse *d=[Mouse new];NSMutableDictionary *result=[Commit(d,after,before,progress,RecoveryBackup()) mutableCopy];
+            result[@"status"]=ConnectionStatus(d);return result;
+        }];
+    }@catch(NSException *e){[self alert:@"Could not apply settings" detail:e.reason];}
 }
 -(void)restore:(id)sender {
-    (void)sender;NSOpenPanel *p=[NSOpenPanel openPanel];p.canChooseDirectories=NO;p.allowsMultipleSelection=NO;p.directoryURL=[[[[NSFileManager defaultManager] URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask] firstObject] URLByAppendingPathComponent:@"M811 Configurator/Backups"];
+    (void)sender;if(self.busy)return;
+    NSOpenPanel *p=[NSOpenPanel openPanel];p.canChooseDirectories=NO;p.allowsMultipleSelection=NO;p.directoryURL=[[[[NSFileManager defaultManager] URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask] firstObject] URLByAppendingPathComponent:@"M811 Configurator/Backups"];
     p.allowedFileTypes=@[@"plist"];p.prompt=@"Restore";if([p runModal]!=NSModalResponseOK)return;
-    @try{NSDictionary *file=[NSDictionary dictionaryWithContentsOfURL:p.URL];Check([file[@"version"] isEqual:@1]&&[file[@"before"] isKindOfClass:NSDictionary.class]&&[file[@"after"] isKindOfClass:NSDictionary.class],@"Not an M811 backup.");
+    @try{
+        NSDictionary *file=[NSDictionary dictionaryWithContentsOfURL:p.URL];Check([file[@"version"] isEqual:@1]&&[file[@"before"] isKindOfClass:NSDictionary.class]&&[file[@"after"] isKindOfClass:NSDictionary.class],@"Not an M811 backup.");
         NSDictionary *from=file[@"before"],*to=file[@"after"];ValidateChange(from,to);
-        Mouse *d=[Mouse new];NSDictionary *live=[d snapshot];Check([live[@"firmware"] isEqual:from[@"firmware"]]&&[live[@"pid"] isEqual:from[@"pid"]],@"Reconnect using the same connection mode and firmware.");
-        for(NSString *key in @[@"general",@"buttons"])Check(Same(live[key],from[key])||Same(live[key],to[key]),@"Current profile does not match either side of this backup. Refusing to overwrite other settings.");
         NSAlert *a=[NSAlert new];a.messageText=@"Restore previous onboard settings?";a.informativeText=@"This only restores changes recorded in this backup. Make sure the intended onboard profile is selected.";[a addButtonWithTitle:@"Restore"];[a addButtonWithTitle:@"Cancel"];if([a runModal]!=NSAlertFirstButtonReturn)return;
-        [self commit:from from:live];}
-    @catch(NSException *e){[self alert:@"Could not restore" detail:e.reason];[self reload:nil];}
+        [self runOperation:@"Restoring mouse settings" operation:^NSDictionary *(Progress progress){
+            Mouse *d=[Mouse new];progress(@"Checking the backup against the active profile…",0.08);
+            NSDictionary *live=[d snapshot];Check([live[@"firmware"] isEqual:from[@"firmware"]]&&[live[@"pid"] isEqual:from[@"pid"]],@"Reconnect using the same connection mode and firmware.");
+            for(NSString *key in @[@"general",@"buttons"])Check(Same(live[key],from[key])||Same(live[key],to[key]),@"Current profile does not match either side of this backup. Refusing to overwrite other settings.");
+            NSMutableDictionary *result=[Commit(d,from,live,progress,RecoveryBackup()) mutableCopy];result[@"status"]=ConnectionStatus(d);return result;
+        }];
+    }@catch(NSException *e){[self alert:@"Could not restore" detail:e.reason];}
 }
+
 @end
 
+@interface TestDevice : NSObject<SettingsDevice>
+@property NSMutableDictionary *state;
+@property NSMutableArray<NSString *> *writes;
+@property BOOL backedUp,failWrite;
+@end
+@implementation TestDevice
+-(NSDictionary *)snapshot{return [self.state copy];}
+-(void)writeBlock:(NSData *)block general:(BOOL)general verifying:(void (^)(void))verifying{
+    Check(self.backedUp,@"Backup must precede hardware writes.");
+    NSString *key=general?@"general":@"buttons";
+    [self.writes addObject:key];verifying();
+    Check(!self.failWrite,@"Simulated readback failure");
+    self.state[key]=block;
+}
+@end
 static void SelfTest(void){
     NSMutableData *g=[NSMutableData dataWithLength:154],*b=[NSMutableData dataWithLength:88];uint8_t *gp=g.mutableBytes,*bp=b.mutableBytes;gp[0]=8;gp[1]=0x21;bp[0]=8;bp[1]=0x22;gp[69]=2;gp[72]=0x42;Put(b,0,Code(0x11,1,0,0));Put(b,1,Code(0x11,2,0,0));Put(b,7,Code(0x50,6,0,0));
     NSDictionary *before=@{@"general":g,@"buttons":b,@"pid":@47,@"firmware":@"2911"};NSMutableData *changed=[b mutableCopy];Put(changed,8,Code(0x21,2,0x3a,0));NSMutableData *light=[g mutableCopy];((uint8_t*)light.mutableBytes)[72]=2;NSDictionary *after=@{@"general":light,@"buttons":changed,@"pid":@47,@"firmware":@"2911"};
     ValidateChange(before,after);Check(At(changed,8)==0x21023a00,@"Shift F1 encode");Check(At(changed,0)==At(b,0),@"Left click preserved");Check(At(changed,7)==At(b,7),@"Profile preserved");NSData *p=Packet(changed,0x22,0x50);const uint8_t *q=p.bytes;Check(p.length==520&&q[0]==8&&q[1]==0x22&&q[3]==0x50&&q[519]==0,@"Packet encoding");Check(!EqualSnapshot(before,after),@"Change detected");
-    Put(changed,0,Code(0x50,1,0,0));BOOL blocked=NO;@try{ValidateChange(before,after);}@catch(NSException *e){blocked=YES;}Check(blocked,@"Protected click change rejected");puts("PASS: encoding, report sizes, preserved slots, protected-button rejection, RGB change and snapshot comparison.");
+    TestDevice *device=[TestDevice new];device.state=[before mutableCopy];device.writes=[NSMutableArray array];
+    NSMutableArray *stages=[NSMutableArray array];__block double last=0;
+    Progress progress=^(NSString *stage,double fraction){Check(fraction>=last&&fraction<=1,@"Progress must advance monotonically");last=fraction;[stages addObject:stage];};
+    SaveBackup backup=^(NSDictionary *a,NSDictionary *b){Check(EqualSnapshot(a,before)&&EqualSnapshot(b,after),@"Incorrect recovery snapshot");device.backedUp=YES;};
+    NSDictionary *res=Commit(device,after,before,progress,backup);
+    Check(EqualSnapshot(res[@"snapshot"],after)&&device.writes.count==2&&stages.count==7,@"Two-block commit progress");
+    Check([stages[2] hasPrefix:@"Writing"]&&[stages[3] hasPrefix:@"Verifying"]&&[stages[6] hasPrefix:@"Verifying the complete"],@"Write and verify stages");
+    [device.writes removeAllObjects];device.backedUp=NO;last=0;[stages removeAllObjects];
+    res=Commit(device,after,after,progress,backup);
+    Check(!device.backedUp&&device.writes.count==0&&[res[@"message"] isEqual:@"No changes to apply."],@"No-op does not write or back up");
+    BOOL stale=NO;last=0;@try{Commit(device,after,before,progress,backup);}@catch(NSException *e){stale=YES;}
+    Check(stale&&!device.backedUp&&device.writes.count==0,@"Stale active profile refused");
+    device.state=[before mutableCopy];device.failWrite=YES;last=0;BOOL failed=NO;
+    @try{Commit(device,after,before,progress,backup);}@catch(NSException *e){failed=YES;}
+    Check(failed&&device.backedUp&&device.writes.count==1,@"Readback failure stops subsequent writes");
+    Put(changed,0,Code(0x50,1,0,0));BOOL blocked=NO;@try{ValidateChange(before,after);}@catch(NSException *e){blocked=YES;}Check(blocked,@"Protected click change rejected");puts("PASS: encoding, report sizes, preserved slots, protected-button rejection, RGB change, snapshot comparison, write/verify stages, no-op, stale profile and readback failure.");
 }
 int main(int argc,const char *argv[]){@autoreleasepool{
     @try{

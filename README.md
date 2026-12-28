@@ -2,7 +2,7 @@
 
 An experimental, independent native macOS configurator for the **Redragon AATROX M811 PRO** (M811RGB-PRO / M811 Aatrox Wireless). It uses Apple's IOKit HID feature reports to edit the mouse's onboard settings. No Windows VM, vendor software, background service or third-party runtime is required.
 
-> **Early prototype:** Tested reading a physical M811 PRO receiver, including the GUI, on Apple Silicon with firmware 2911. Offline encoding/safety tests pass. Physical writes and restore have not yet been verified. Review the source, keep an original backup, and try one reversible setting first. Use at your own risk.
+> **Early prototype:** Tested reading a physical M811 PRO receiver, including the GUI, on Apple Silicon with firmware 2911. Offline encoding/safety tests pass. The owner reports that programming the mouse works well; independent physical-write and restore testing is still pending. Review the source, keep an original backup, and try one reversible setting first. Use at your own risk.
 
 ## AI authorship
 
@@ -20,6 +20,7 @@ The Linux project and its protocol research are the work of the upstream author,
 - Configure DPI levels, polling rate, RGB effect and brightness.
 - Read the current onboard profile, including firmware and battery when available.
 - Back up prior configuration before an actual write and verify it by reading back. Restore from a matching local backup.
+- Responsive native progress panel for reading, writing and verifying settings without blocking the UI.
 - Preserve left/right click, wheel, underside profile switch, reserved button slots and undocumented configuration bytes.
 - No keylogging, automatic keystroke generation, macros, firmware flashing or network communication.
 
@@ -57,7 +58,7 @@ The mouse's configuration interface is exposed as a keyboard HID interface. macO
 1. Connect the mouse using its USB cable or 2.4 GHz receiver.
 2. Open the app and check the connected status. Reload after changing the underside profile or connection mode.
 3. Change a binding or sensor/lighting setting. Leaving **Keep** selected preserves that button. Modifiers apply only to keyboard key choices.
-4. Click **Apply to mouse**. The active profile is re-read to detect changes, a local backup is created, and changed blocks are written and checked.
+4. Click **Apply to mouse**. The active profile is re-read to detect changes, a local backup is created, and changed blocks are written and checked. A progress panel shows the current stage; keep the mouse connected until verification finishes.
 5. Test the chosen input in a safe application. If a write fails or readback differs, reload to inspect the mouse instead of repeatedly applying.
 
 The physical ECO switch disables wireless RGB. Brightness zero in the app is the minimum; it has not been verified as an off mode. You can also assign **Toggle lighting** to a side button.
@@ -71,7 +72,7 @@ make test
 make info
 ```
 
-`--self-test` is an offline check of encoding, report length, preservation of protected slots, RGB edits and snapshot comparison. `--info` only reads the hardware. These tests do not prove that physical settings writes work.
+`--self-test` is an offline check of encoding, report length, preservation of protected slots, RGB edits, snapshot comparison, staged write/verify progress, no-op, stale-profile rejection and simulated readback failure. `--info` only reads the hardware. These tests do not prove that physical settings writes work.
 
 ## Attribution and license
 
