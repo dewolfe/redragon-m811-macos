@@ -16,12 +16,12 @@ The Linux project and its protocol research are the work of the upstream author,
 
 ## Features
 
-- Remap the eight numbered side buttons, two side rocker buttons, and two DPI buttons to single keyboard keys (with optional modifiers) or supported mouse functions.
+- Remap the eight numbered side buttons, two side rocker buttons, two DPI buttons, and wheel press (middle click) to single keyboard keys (with optional modifiers) or supported mouse functions.
 - Configure DPI levels, polling rate, RGB effect and brightness.
 - Read the current onboard profile, including firmware and battery when available.
 - Back up prior configuration before an actual write and verify it by reading back. Restore from a matching local backup.
 - Responsive native progress panel for reading, writing and verifying settings without blocking the UI.
-- Preserve left/right click, wheel, underside profile switch, reserved button slots and undocumented configuration bytes.
+- Preserve left/right click, wheel scrolling, underside profile switch, reserved button slots and undocumented configuration bytes.
 - No keylogging, automatic keystroke generation, macros, firmware flashing or network communication.
 
 ## Compatibility
@@ -57,7 +57,7 @@ The mouse's configuration interface is exposed as a keyboard HID interface. macO
 
 1. Connect the mouse using its USB cable or 2.4 GHz receiver.
 2. Open the app and check the connected status. Reload after changing the underside profile or connection mode.
-3. Change a binding or sensor/lighting setting. Leaving **Keep** selected preserves that button. Modifiers apply only to keyboard key choices.
+3. Change a binding or sensor/lighting setting. Leaving **Keep** selected preserves that button. Modifiers apply only to keyboard key choices. To restore normal wheel press after remapping it, select Middle click.
 4. Click **Apply to mouse**. The active profile is re-read to detect changes, a local backup is created, and changed blocks are written and checked. A progress panel shows the current stage; keep the mouse connected until verification finishes.
 5. Test the chosen input in a safe application. If a write fails or readback differs, reload to inspect the mouse instead of repeatedly applying.
 
@@ -72,7 +72,7 @@ make test
 make info
 ```
 
-`--self-test` is an offline check of encoding, report length, preservation of protected slots, RGB edits, snapshot comparison, staged write/verify progress, no-op, stale-profile rejection and simulated readback failure. `--info` only reads the hardware. These tests do not prove that physical settings writes work.
+`--self-test` is an offline check of encoding, report length, preservation of protected slots, wheel press remapping and restoration, RGB edits, snapshot comparison, staged write/verify progress, no-op, stale-profile rejection and simulated readback failure. `--info` only reads the hardware. These tests do not prove that physical settings writes work.
 
 ## Attribution and license
 

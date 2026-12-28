@@ -23,8 +23,8 @@ static int Interface(IOHIDDeviceRef d) {
 }
 static NSData *Payload(NSData *d) { return [d subdataWithRange:NSMakeRange(8,d.length-8)]; }
 static BOOL Same(NSData *a,NSData *b){return a.length==b.length && [Payload(a) isEqual:Payload(b)];}
-static NSArray<NSNumber *> *Slots(void){return @[@8,@9,@10,@11,@12,@13,@14,@15,@4,@3,@5,@6];}
-static NSArray<NSString *> *Names(void){return @[@"Side 1",@"Side 2",@"Side 3",@"Side 4",@"Side 5",@"Side 6",@"Side 7",@"Side 8",@"Rocker front",@"Rocker rear",@"DPI + button",@"DPI − button"];}
+static NSArray<NSNumber *> *Slots(void){return @[@8,@9,@10,@11,@12,@13,@14,@15,@4,@3,@5,@6,@2];}
+static NSArray<NSString *> *Names(void){return @[@"Side 1",@"Side 2",@"Side 3",@"Side 4",@"Side 5",@"Side 6",@"Side 7",@"Side 8",@"Rocker front",@"Rocker rear",@"DPI + button",@"DPI − button",@"Wheel press"];}
 static uint32_t Code(uint8_t a,uint8_t b,uint8_t c,uint8_t d){return ((uint32_t)a<<24)|((uint32_t)b<<16)|((uint32_t)c<<8)|d;}
 static uint32_t At(NSData *b,NSUInteger slot){const uint8_t *p=b.bytes;NSUInteger i=8+4*slot;return Code(p[i],p[i+1],p[i+2],p[i+3]);}
 static void Put(NSMutableData *b,NSUInteger slot,uint32_t v){uint8_t *p=b.mutableBytes;NSUInteger i=8+4*slot;p[i]=v>>24;p[i+1]=v>>16;p[i+2]=v>>8;p[i+3]=v;}
@@ -163,7 +163,7 @@ static void AddChoice(NSPopUpButton *p,NSString *s,NSInteger tag){[p addItemWith
     Place(v,Label(@"BUTTONS", [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold]),24,565,400,23);
     self.bindings=[NSMutableArray array];self.modifiers=[NSMutableArray array];
     for(NSUInteger i=0;i<Slots().count;i++){
-        CGFloat x=i<6?24:424,y=528-(i%6)*42;
+        CGFloat x=i<6?24:424,y=528-(i<6?i:i-6)*36;
         Place(v,Label(Names()[i],[NSFont systemFontOfSize:13]),x,y,104,25);
         NSPopUpButton *key=Popup(),*mod=Popup();[self.bindings addObject:key];[self.modifiers addObject:mod];
         Place(v,key,x+104,y,164,28);Place(v,mod,x+270,y,118,28);
@@ -179,7 +179,7 @@ static void AddChoice(NSPopUpButton *p,NSString *s,NSInteger tag){[p addItemWith
     self.effect=Popup();AddChoice(self.effect,@"Colorful streaming",1);AddChoice(self.effect,@"Steady",2);AddChoice(self.effect,@"Breathing",3);Place(v,self.effect,120,167,250,28);self.effect.target=self;self.effect.action=@selector(effectChanged:);
     Place(v,Label(@"Brightness",[NSFont systemFontOfSize:13]),424,167,90,26);
     self.brightness=Popup();for(int i=0;i<=4;i++)AddChoice(self.brightness,i==0?@"0 (minimum)": [NSString stringWithFormat:@"%d",i],i);Place(v,self.brightness,518,167,160,28);
-    NSTextField *hint=[NSTextField wrappingLabelWithString:@"Only the active onboard profile is edited. Left/right click, wheel and the underside profile switch stay unchanged. ECO switch disables wireless RGB; brightness zero is the minimum, not a confirmed off mode."];hint.textColor=NSColor.secondaryLabelColor;hint.font=[NSFont systemFontOfSize:12];Place(v,hint,24,108,772,48);
+    NSTextField *hint=[NSTextField wrappingLabelWithString:@"Only the active onboard profile is edited. Left/right click, wheel scrolling and the underside profile switch stay unchanged. ECO switch disables wireless RGB; brightness zero is the minimum, not a confirmed off mode."];hint.textColor=NSColor.secondaryLabelColor;hint.font=[NSFont systemFontOfSize:12];Place(v,hint,24,108,772,48);
     self.reloadButton=[NSButton buttonWithTitle:@"Reload from mouse" target:self action:@selector(reload:)];Place(v,self.reloadButton,24,61,160,32);
     self.undo=[NSButton buttonWithTitle:@"Restore backup…" target:self action:@selector(restore:)];Place(v,self.undo,192,61,150,32);
     self.apply=[NSButton buttonWithTitle:@"Apply to mouse" target:self action:@selector(apply:)];self.apply.bezelStyle=NSBezelStyleRounded;Place(v,self.apply,620,61,176,32);
@@ -333,9 +333,9 @@ static void AddChoice(NSPopUpButton *p,NSString *s,NSInteger tag){[p addItemWith
 }
 @end
 static void SelfTest(void){
-    NSMutableData *g=[NSMutableData dataWithLength:154],*b=[NSMutableData dataWithLength:88];uint8_t *gp=g.mutableBytes,*bp=b.mutableBytes;gp[0]=8;gp[1]=0x21;bp[0]=8;bp[1]=0x22;gp[69]=2;gp[72]=0x42;Put(b,0,Code(0x11,1,0,0));Put(b,1,Code(0x11,2,0,0));Put(b,7,Code(0x50,6,0,0));
-    NSDictionary *before=@{@"general":g,@"buttons":b,@"pid":@47,@"firmware":@"2911"};NSMutableData *changed=[b mutableCopy];Put(changed,8,Code(0x21,2,0x3a,0));NSMutableData *light=[g mutableCopy];((uint8_t*)light.mutableBytes)[72]=2;NSDictionary *after=@{@"general":light,@"buttons":changed,@"pid":@47,@"firmware":@"2911"};
-    ValidateChange(before,after);Check(At(changed,8)==0x21023a00,@"Shift F1 encode");Check(At(changed,0)==At(b,0),@"Left click preserved");Check(At(changed,7)==At(b,7),@"Profile preserved");NSData *p=Packet(changed,0x22,0x50);const uint8_t *q=p.bytes;Check(p.length==520&&q[0]==8&&q[1]==0x22&&q[3]==0x50&&q[519]==0,@"Packet encoding");Check(!EqualSnapshot(before,after),@"Change detected");
+    NSMutableData *g=[NSMutableData dataWithLength:154],*b=[NSMutableData dataWithLength:88];uint8_t *gp=g.mutableBytes,*bp=b.mutableBytes;gp[0]=8;gp[1]=0x21;bp[0]=8;bp[1]=0x22;gp[69]=2;gp[72]=0x42;Put(b,0,Code(0x11,1,0,0));Put(b,1,Code(0x11,2,0,0));Put(b,2,Code(0x11,4,0,0));Put(b,7,Code(0x50,6,0,0));
+    NSDictionary *before=@{@"general":g,@"buttons":b,@"pid":@47,@"firmware":@"2911"};NSMutableData *changed=[b mutableCopy];Put(changed,8,Code(0x21,2,0x3a,0));Put(changed,2,Code(0x21,0,0x3b,0));NSMutableData *light=[g mutableCopy];((uint8_t*)light.mutableBytes)[72]=2;NSDictionary *after=@{@"general":light,@"buttons":changed,@"pid":@47,@"firmware":@"2911"};
+    ValidateChange(before,after);Check(At(changed,8)==0x21023a00,@"Shift F1 encode");Check(Slots().count==Names().count&&[Slots() containsObject:@2],@"Wheel press slot is editable");Check(At(changed,2)==0x21003b00,@"Wheel press F2 encode");Check(At(changed,0)==At(b,0)&&At(changed,1)==At(b,1),@"Primary clicks preserved");Check(At(changed,7)==At(b,7),@"Profile preserved");NSData *p=Packet(changed,0x22,0x50);const uint8_t *q=p.bytes;Check(p.length==520&&q[0]==8&&q[1]==0x22&&q[3]==0x50&&q[519]==0,@"Packet encoding");Check(!EqualSnapshot(before,after),@"Change detected");
     TestDevice *device=[TestDevice new];device.state=[before mutableCopy];device.writes=[NSMutableArray array];
     NSMutableArray *stages=[NSMutableArray array];__block double last=0;
     Progress progress=^(NSString *stage,double fraction){Check(fraction>=last&&fraction<=1,@"Progress must advance monotonically");last=fraction;[stages addObject:stage];};
@@ -351,7 +351,7 @@ static void SelfTest(void){
     device.state=[before mutableCopy];device.failWrite=YES;last=0;BOOL failed=NO;
     @try{Commit(device,after,before,progress,backup);}@catch(NSException *e){failed=YES;}
     Check(failed&&device.backedUp&&device.writes.count==1,@"Readback failure stops subsequent writes");
-    Put(changed,0,Code(0x50,1,0,0));BOOL blocked=NO;@try{ValidateChange(before,after);}@catch(NSException *e){blocked=YES;}Check(blocked,@"Protected click change rejected");puts("PASS: encoding, report sizes, preserved slots, protected-button rejection, RGB change, snapshot comparison, write/verify stages, no-op, stale profile and readback failure.");
+    Put(changed,0,Code(0x50,1,0,0));BOOL blocked=NO;@try{ValidateChange(before,after);}@catch(NSException *e){blocked=YES;}Check(blocked,@"Protected click change rejected");Put(changed,0,At(b,0));Put(changed,1,Code(0x50,1,0,0));blocked=NO;@try{ValidateChange(before,after);}@catch(NSException *e){blocked=YES;}Check(blocked,@"Protected right click change rejected");Put(changed,1,At(b,1));Put(changed,2,Code(0x11,4,0,0));ValidateChange(before,after);Check(At(changed,2)==At(b,2),@"Wheel press restored to middle click");puts("PASS: encoding, report sizes, preserved slots, protected-button rejection, wheel press remap and restore, RGB change, snapshot comparison, write/verify stages, no-op, stale profile and readback failure.");
 }
 int main(int argc,const char *argv[]){@autoreleasepool{
     @try{
